@@ -3,9 +3,15 @@ let
     korora = import ../types/types.nix;
   };
 
+  # Error-as-value combinators (result) and diagnostic construction (error), used
+  # throughout this file so a failed check can be collected instead of thrown.
+  result = import ./lib/result.nix { };
+  error = import ./lib/error.nix { };
+
   # Helper functions for users, accessed through `adios.lib`
   lib = {
-    importModules = import ./lib/importModules.nix { inherit adios; };
+    importModules = import ./lib/importModules.nix { inherit adios error; };
+    inherit result error;
   };
 
   inherit (builtins)
@@ -40,15 +46,32 @@ let
   # Call a function with only it's supported attributes.
   callFunction = fn: attrs: fn (intersectAttrs (functionArgs fn) attrs);
 
-  # Compute options from defaults & provided args
+  # Compute options from defaults & provided args. Returns an attrset of Result (see
+  # ./lib/result.nix), not of plain values: a caller that wants the values back
+  # unwraps lazily with error.unwrapAttrs, so a bad option's Result only throws if
+  # something actually reads that key, while a checker can fold every entry with
+  # result.collectAttrs to report every bad option in one pass instead of stopping
+  # at the first.
   computeOptions =
     let
+      # pos is the position of the binding that set value (its default, its
+      # defaultFunc, or the value the caller passed). primaryValue points the label
+      # at the value itself, not at the start of the binding pos anchors.
       checkOption =
-        errorPrefix: option: value:
+        pos: errorPrefix: option: value:
         let
           err = option.type.verify value;
         in
-        if err != null then (throw "${errorPrefix}: ${err}") else value;
+        if err == null then
+          result.ok value
+        else
+          result.err1 (
+            error.diagnostic {
+              code = "adios.option.type-mismatch";
+              message = "${errorPrefix}: ${err}";
+              labels = error.primaryValue pos "wrong type here";
+            }
+          );
     in
     {
       # Computed args fixpoint
@@ -69,24 +92,27 @@ let
         in
         # Nested options: recurse, merging passed values with the declared defaults.
         # Checked first: a sub option has no type of its own, so a value passed at
-        # its name must recurse rather than hit the scalar type check.
+        # its name must recurse rather than hit the scalar type check. The recursive
+        # call returns an attrset of Result too; collectAttrs folds it to one Result
+        # of plain values, so a sub option reads exactly like a leaf option.
         if option ? options then
           let
-            value = computeOptions {
+            value = result.collectAttrs (computeOptions {
               inherit args;
               errorPrefix = errorPrefix';
               inherit (option) options;
               passedArgs = passedArgs.${name} or { };
-            };
+            });
           in
-          # Only return a value if suboptions actually returned anything
-          if value != { } then [ { inherit name value; } ] else [ ]
+          if value.ok && value.value == { } then [ ] else [ { inherit name value; } ]
         # Explicitly passed value
         else if passedArgs ? ${name} then
           [
             {
               inherit name;
-              value = checkOption errorPrefix' option passedArgs.${name};
+              value =
+                checkOption (builtins.unsafeGetAttrPos name passedArgs) errorPrefix' option
+                  passedArgs.${name};
             }
           ]
         # Default value
@@ -94,7 +120,7 @@ let
           [
             {
               inherit name;
-              value = checkOption errorPrefix' option option.default;
+              value = checkOption (builtins.unsafeGetAttrPos "default" option) errorPrefix' option option.default;
             }
           ]
         # Computed default value
@@ -103,7 +129,9 @@ let
             {
               # Compute value with args fixpoint
               inherit name;
-              value = checkOption errorPrefix' option (callFunction option.defaultFunc args);
+              value = checkOption (builtins.unsafeGetAttrPos "defaultFunc" option) errorPrefix' option (
+                callFunction option.defaultFunc args
+              );
             }
           ]
         # Nothing passed & no default. Leave unset.
@@ -112,69 +140,103 @@ let
       ) (attrNames options)
     );
 
-  # Lazy typecheck options
+  # Lazy typecheck options. pos is the position of the module's whole options field:
+  # a bad option definition is a module author mistake, so the label points at the
+  # declaration and no further.
   checkOptionsType =
-    errorPrefix: options:
+    pos: errorPrefix: options:
     mapAttrs (
       name: option:
       if option ? options then
-        { options = checkOptionsType "${errorPrefix}: in option '${name}'" option.options; }
+        { options = checkOptionsType pos "${errorPrefix}: in option '${name}'" option.options; }
       else
         let
           err = types.modules.option.verify option;
         in
-        if err != null then throw "${errorPrefix}: in option '${name}': type error: ${err}" else option
+        if err != null then
+          error.throw {
+            code = "adios.option.invalid-definition";
+            message = "${errorPrefix}: in option '${name}': type error: ${err}";
+            labels = error.primary pos "declared here";
+          }
+        else
+          option
     ) options;
 
-  # Lazy type check an attrset
+  # Lazy type check an attrset. pos labels the declaring field as a whole.
   checkAttrsOf =
-    errorPrefix: type: value:
+    pos: errorPrefix: type: value:
     let
       err = type.verify value;
     in
     if err == null then
       value
     else if isAttrs value then
-      mapAttrs (name: checkAttrsOf "${errorPrefix}: in attr '${name}'" type) value
+      mapAttrs (name: checkAttrsOf pos "${errorPrefix}: in attr '${name}'" type) value
     else
-      throw "${errorPrefix}: in attr: ${err}";
+      error.throw {
+        code = "adios.module.invalid-definition";
+        message = "${errorPrefix}: in attr: ${err}";
+        labels = error.primary pos "declared here";
+      };
 
-  # Check a single type with error prefix
+  # Check a single type with error prefix. pos labels the declaring field as a whole.
   checkType =
-    errorPrefix: type: value:
+    pos: errorPrefix: type: value:
     let
       err = type.verify value;
     in
-    if err == null then value else throw "${errorPrefix}: ${err}";
+    if err == null then
+      value
+    else
+      error.throw {
+        code = "adios.module.invalid-definition";
+        message = "${errorPrefix}: ${err}";
+        labels = error.primary pos "declared here";
+      };
 
   # Type check a module lazily
   loadModule =
     def:
     let
+      namePos = builtins.unsafeGetAttrPos "name" def;
       errorPrefix =
-        if def ? name then "in module ${types.string.check def.name def.name}" else "in module";
+        if def ? name then
+          "in module ${checkType namePos "in module: while checking 'name'" types.string def.name}"
+        else
+          "in module";
     in
     # The loaded module instance
     {
-      options = checkOptionsType "${errorPrefix} options definition" (def.options or { });
+      options =
+        checkOptionsType (builtins.unsafeGetAttrPos "options" def) "${errorPrefix} options definition"
+          (def.options or { });
 
       modules = mapAttrs (_: loadModule) (def.modules or { });
 
-      lib = checkType "${errorPrefix}: while checking 'lib'" types.modules.lib (def.lib or { });
+      lib =
+        checkType (builtins.unsafeGetAttrPos "lib" def) "${errorPrefix}: while checking 'lib'"
+          types.modules.lib
+          (def.lib or { });
 
-      types = checkAttrsOf "${errorPrefix}: while checking 'types'" types.modules.typedef (
-        def.types or { }
-      );
+      types =
+        checkAttrsOf (builtins.unsafeGetAttrPos "types" def) "${errorPrefix}: while checking 'types'"
+          types.modules.typedef
+          (def.types or { });
 
-      inputs = checkAttrsOf "${errorPrefix}: while checking 'inputs'" types.modules.input (
-        def.inputs or { }
-      );
+      inputs =
+        checkAttrsOf (builtins.unsafeGetAttrPos "inputs" def) "${errorPrefix}: while checking 'inputs'"
+          types.modules.input
+          (def.inputs or { });
     }
     // (optionalAttrs (def ? name) {
-      name = checkType "${errorPrefix}: while checking 'name'" types.string def.name;
+      name = checkType namePos "${errorPrefix}: while checking 'name'" types.string def.name;
     })
     // (optionalAttrs (def ? impl) {
-      impl = checkType "${errorPrefix}: while checking 'impl'" types.function def.impl;
+      impl =
+        checkType (builtins.unsafeGetAttrPos "impl" def) "${errorPrefix}: while checking 'impl'"
+          types.function
+          def.impl;
     });
 
   # Merge lhs & rhs recursing into suboptions
@@ -219,18 +281,22 @@ let
       in
       # Assert that module input begins with a /
       if head tokens != "" then
-        throw ''
-          Module path `${name}` does not start with a slash.
-          Module paths should look like "/nixpkgs", which refers to `root.modules.nixpkgs`.
-        ''
+        error.throw {
+          code = "adios.module.bad-path";
+          message = "module path '${name}' does not start with a slash";
+          help = ''module paths should look like "/nixpkgs", which refers to `root.modules.nixpkgs`'';
+        }
       else
         foldl' (
           module: tok:
           if !module.modules ? ${tok} then
-            throw ''
-              Module path `${tok}` is not a child module of `${module.name or anonymousModuleName}`.
-              Valid children of `${module.name or anonymousModuleName}`: [${concatStringsSep ", " (attrNames module.modules)}]
-            ''
+            error.throw {
+              code = "adios.module.no-such-child";
+              message = "module path '${tok}' is not a child module of '${module.name or anonymousModuleName}'";
+              help = "valid children of '${
+                module.name or anonymousModuleName
+              }': [${concatStringsSep ", " (attrNames module.modules)}]";
+            }
           else
             module.modules.${tok}
         ) module (tail tokens);
@@ -271,26 +337,38 @@ let
     rec {
       # Computed options/inputs for each module in resolution
       args =
-        mapAttrs (modulePath: module: {
-          inputs = mapAttrs (_: input:
-            args.${absModulePath modulePath input.path}.options
-          ) module.inputs;
+        mapAttrs (
+          modulePath: module:
+          let
+            # Options as raw Results, kept as their own field so a checker can fold
+            # every module's option diagnostics together with result.collectAttrs
+            # without forcing anything the module's own impl would not.
+            optionResults = computeOptions {
+              args = args.${modulePath};
+              errorPrefix = "while computing ${modulePath} args";
+              inherit (module) options;
+              passedArgs = options.${modulePath} or { };
+            };
+          in
+          {
+            inputs = mapAttrs (_: input: args.${absModulePath modulePath input.path}.options) module.inputs;
 
-          # Map input names to the impl return value of the referenced module
-          results = mapAttrs (inputName: input:
-            let depPath = absModulePath modulePath input.path;
-            in if results ? ${depPath}
-               then results.${depPath}
-               else throw "Module '${depPath}' (input '${inputName}' of '${modulePath}') has no impl, so it has no result"
-          ) module.inputs;
+            # Map input names to the impl return value of the referenced module
+            results = mapAttrs (
+              inputName: input:
+              let
+                depPath = absModulePath modulePath input.path;
+              in
+              results.${depPath} or (error.throw {
+                code = "adios.module.no-impl";
+                message = "module '${depPath}' (input '${inputName}' of '${modulePath}') has no impl, so it has no result";
+              })
+            ) module.inputs;
 
-          options = computeOptions {
-            args = args.${modulePath};
-            errorPrefix = "while computing ${modulePath} args";
-            inherit (module) options;
-            passedArgs = options.${modulePath} or { };
-          };
-        }) resolution
+            options = error.unwrapAttrs optionResults;
+            inherit optionResults;
+          }
+        ) resolution
         // memoArgs;
 
       inherit options resolution;
@@ -331,19 +409,26 @@ let
           _: input: (getModule root (absModulePath modulePath input.path)).args.options
         ) module.inputs;
 
-        results = mapAttrs (inputName: input:
-          let dep = getModule root (absModulePath modulePath input.path);
-          in if dep ? impl
-             then callFunction dep.impl dep.args
-             else throw "Module at input '${inputName}' of '${modulePath}' has no impl, so it has no result"
+        results = mapAttrs (
+          inputName: input:
+          let
+            dep = getModule root (absModulePath modulePath input.path);
+          in
+          if dep ? impl then
+            callFunction dep.impl dep.args
+          else
+            error.throw {
+              code = "adios.module.no-impl";
+              message = "module at input '${inputName}' of '${modulePath}' has no impl, so it has no result";
+            }
         ) module.inputs;
 
-        options = computeOptions {
+        options = error.unwrapAttrs (computeOptions {
           inherit args;
           errorPrefix = "while computing ${modulePath} args";
           inherit (module) options;
           passedArgs = passedArgs.${modulePath} or { };
-        };
+        });
       };
     in
     args;
@@ -397,13 +482,13 @@ let
                       # Re-compute args fixpoint with passed args
                       {
                         inherit (self.args) inputs results;
-                        options = computeOptions {
+                        options = error.unwrapAttrs (computeOptions {
                           inherit args;
                           inherit (module) options;
                           errorPrefix = "while calling ${modulePath}";
                           # Concat passed options with options passed to tree eval
                           passedArgs = mergeOptionsUnchecked self.options passedOptions implOptions;
-                        };
+                        });
                       };
                 in
                 # Call implementation
@@ -444,10 +529,11 @@ let
               if resolve then
                 resolveTree root (attrNames options')
               else
-                throw ''
-                  Module overriding caused re-resolving, which is disabled.
-                  Differing modules: ${concatStringsSep " " newModuleNames}
-                ''
+                error.throw {
+                  code = "adios.tree.override-disabled";
+                  message = "module overriding caused re-resolving, which is disabled";
+                  notes = [ "differing modules: ${concatStringsSep " " newModuleNames}" ];
+                }
             )
           else
             prevEval.resolution;

@@ -1,4 +1,4 @@
-{ adios }:
+{ adios, error }:
 
 let
   inherit (builtins)
@@ -44,13 +44,11 @@ listToAttrs (
           {
             name =
               if files ? ${moduleName} then
-                throw ''
-                  Module ${moduleName} was provided by both:
-                  - ${rootPath}/${moduleName}/default.nix
-                  - ${name}
-
-                  This is ambigious. Restructure your code to not have ambigious module names.
-                ''
+                error.throw {
+                  code = "adios.module.ambiguous-file";
+                  message = "module '${moduleName}' was provided by both '${rootPath}/${moduleName}/default.nix' and '${name}'";
+                  help = "restructure your code so the module name isn't ambiguous";
+                }
               else
                 moduleName;
             value = import "${toString rootPath}/${name}" moduleArgs;
