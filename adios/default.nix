@@ -67,8 +67,22 @@ let
           option = options.${name};
           errorPrefix' = "${errorPrefix}: in option '${name}'";
         in
+        # Nested options: recurse, merging passed values with the declared defaults.
+        # Checked first: a sub option has no type of its own, so a value passed at
+        # its name must recurse rather than hit the scalar type check.
+        if option ? options then
+          let
+            value = computeOptions {
+              inherit args;
+              errorPrefix = errorPrefix';
+              inherit (option) options;
+              passedArgs = passedArgs.${name} or { };
+            };
+          in
+          # Only return a value if suboptions actually returned anything
+          if value != { } then [ { inherit name value; } ] else [ ]
         # Explicitly passed value
-        if passedArgs ? ${name} then
+        else if passedArgs ? ${name} then
           [
             {
               inherit name;
@@ -92,18 +106,6 @@ let
               value = checkOption errorPrefix' option (callFunction option.defaultFunc args);
             }
           ]
-        # Compute nested options
-        else if option ? options then
-          let
-            value = computeOptions {
-              inherit args;
-              errorPrefix = errorPrefix';
-              options = options.${name};
-              passedArgs = passedArgs.${name} or { };
-            };
-          in
-          # Only return a value if suboptions actually returned anything
-          if value != { } then [ { inherit name value; } ] else [ ]
         # Nothing passed & no default. Leave unset.
         else
           [ ]
