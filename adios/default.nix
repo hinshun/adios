@@ -228,6 +228,12 @@ let
         checkAttrsOf (builtins.unsafeGetAttrPos "inputs" def) "${errorPrefix}: while checking 'inputs'"
           types.modules.input
           (def.inputs or { });
+
+      # Contract declarations. A contract is a typed many-producers-to-one-consumer
+      # aggregation (see evalModuleTree): producers add to it by returning provides
+      # from their impl, and consumers read the merged value. Passed through as
+      # declared; provided values are checked where the contract is folded.
+      contracts = def.contracts or { };
     }
     // (optionalAttrs (def ? name) {
       name = checkType namePos "${errorPrefix}: while checking 'name'" types.string def.name;
@@ -324,6 +330,58 @@ let
         })
     );
 
+  # Verify a single provided value against its contract's declared type, so a
+  # wrong-shaped value is a precise error naming the producer rather than a failure
+  # when a consumer reads the merged value. Runs while a contract is folded (see
+  # foldContracts), where consumes is already a resolved attrset, so it never forces
+  # a value before consumes exists; forcing earlier would create a fixpoint cycle,
+  # since a provided value may read another contract. A contract may omit type, in
+  # which case what producers give it is unchecked.
+  checkProvidedType =
+    p: decl: path: value:
+    if decl ? type then
+      let
+        err = decl.type.verify value;
+      in
+      if err == null then
+        value
+      else
+        error.throw {
+          code = "adios.contract.wrong-shape";
+          message = "module '${p}' provides '${concatStringsSep "." path}' with a value of the wrong shape: ${err}";
+        }
+    else
+      value;
+
+  # Contract names may be nested, so a module's provided values form an attrset
+  # tree. Look a contract's path up in one walk: [ value ] if the module provides at
+  # that path, [ ] if not, so the caller maps over zero-or-one matches without a
+  # second traversal.
+  lookupProvided =
+    path: attrs:
+    if path == [ ] then
+      [ attrs ]
+    else if isAttrs attrs && attrs ? ${head path} then
+      lookupProvided (tail path) attrs.${head path}
+    else
+      [ ];
+
+  # Deep-merge two contract declaration trees. A contract (a leaf) carries a merge
+  # key; a namespace holds contract children. Namespaces combine; a leaf wins, since
+  # a contract is declared once.
+  mergeContractDefs =
+    a: b:
+    listToAttrs (
+      map (name: {
+        inherit name;
+        value =
+          if (a ? ${name}) && (b ? ${name}) && !(a.${name} ? merge) && !(b.${name} ? merge) then
+            mergeContractDefs a.${name} b.${name}
+          else
+            b.${name} or a.${name};
+      }) (attrNames a ++ filter (k: !(a ? ${k})) (attrNames b))
+    );
+
   evalModuleTree =
     {
       # Passed options
@@ -335,8 +393,10 @@ let
       memoResults ? { },
     }:
     rec {
-      # Computed options/inputs for each module in resolution
-      args =
+      # Computed options/inputs for each module in resolution. The merged contract
+      # values are layered on last as consumes, so a memoised arg set from a
+      # previous eval also reads the current values.
+      args = mapAttrs (_: a: a // { inherit consumes; }) (
         mapAttrs (
           modulePath: module:
           let
@@ -369,7 +429,8 @@ let
             inherit optionResults;
           }
         ) resolution
-        // memoArgs;
+        // memoArgs
+      );
 
       inherit options resolution;
 
@@ -393,6 +454,87 @@ let
           ) (attrNames resolution)
         )
         // memoResults;
+
+      # The contract fold. A contract is declared by any module in the resolved
+      # closure via `contracts.<name> = { merge; type?; }`. Every module's impl may
+      # add to a contract by returning `provides.<name>`, and may read the merged
+      # value through the consumes argument. This is the many-producers-to-one-
+      # consumer aggregation the tree otherwise lacks: the consumer sees the union
+      # without an edge to any producer, and only modules in the resolved closure
+      # provide to it.
+      #
+      # It does not create a fixpoint cycle: consumes forces each module's provides
+      # field, a lazy sibling of the fields that read consumes, so a provided value
+      # must never read the contract it feeds.
+      contractDefs = foldl' (acc: p: mergeContractDefs acc (resolution.${p}.contracts or { })) { } (
+        attrNames resolution
+      );
+
+      # Fold the provided values into a merged-value tree of the same shape as the
+      # declarations. A contract (a node with merge) collects the value each module
+      # provides at its path and reduces them with its merge function; a namespace
+      # recurses. merge maps the whole { <modulePath> = value; } set to the
+      # aggregate, so a contract can concatenate, union, deep-merge, or reject a
+      # collision naming the modules; the engine privileges no particular reducer.
+      foldContracts =
+        prefix: defs:
+        mapAttrs (
+          name: node:
+          let
+            path = prefix ++ [ name ];
+          in
+          if node ? merge then
+            node.merge (
+              listToAttrs (
+                concatMap (
+                  p:
+                  map (v: {
+                    name = p;
+                    value = checkProvidedType p node path v;
+                  }) (lookupProvided path ((results.${p} or { }).provides or { }))
+                ) (attrNames resolution)
+              )
+            )
+          else
+            foldContracts path node
+        ) defs;
+
+      # Every provided value must land on a declared contract. Walk each module's
+      # provides against the declarations, collecting every key that misses (not
+      # just the first) into one Result, so a mistyped or undeclared contract name
+      # is a hard error rather than a silently dropped value. Only the tree
+      # structure is walked, down to each declared contract, never a provided
+      # value.
+      checkProvides =
+        p: defs: path: c:
+        if defs ? merge then
+          result.ok null
+        else
+          result.collect (
+            map (
+              key:
+              if defs ? ${key} then
+                checkProvides p defs.${key} (path ++ [ key ]) c.${key}
+              else
+                result.err1 (
+                  error.diagnostic {
+                    code = "adios.contract.undeclared";
+                    message = "module '${p}' provides to undeclared contract '${
+                      concatStringsSep "." (path ++ [ key ])
+                    }'";
+                  }
+                )
+            ) (attrNames c)
+          );
+      providesChecked = result.collect (
+        map (p: checkProvides p contractDefs [ ] ((results.${p} or { }).provides or { })) (
+          attrNames resolution
+        )
+      );
+
+      # The merged contract values. Unwrapping providesChecked first means any use
+      # of a contract reports every misdirected provides at once.
+      consumes = builtins.seq (error.unwrap providesChecked) (foldContracts [ ] contractDefs);
     };
 
   computeArgs =
