@@ -605,6 +605,21 @@ let
       override = mkOverride root evalParams;
     };
 
+  # Load a root module and evaluate it against passed options, returning the raw
+  # eval context (args, results, resolution) rather than the callable tree. This is
+  # the entry point for callers that want the context itself, such as a checker
+  # folding optionResults across every module.
+  eval =
+    unloadedRoot:
+    {
+      options ? { },
+    }:
+    let
+      root = loadModule unloadedRoot;
+      resolution = resolveTree root (attrNames options);
+    in
+    evalModuleTree { inherit resolution options; };
+
   adios =
     (loadModule {
       name = "adios";
@@ -614,6 +629,15 @@ let
       # Overwrite default functor with one that _does not_ do type checking.
       # `load` does it's own type checking.
       __functor = _: loadTree;
+
+      # Raw evaluation entry points, for callers that resolve and evaluate a module
+      # tree themselves.
+      inherit
+        eval
+        loadModule
+        resolveTree
+        evalModuleTree
+        ;
     };
 
 in
