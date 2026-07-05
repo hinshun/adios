@@ -390,6 +390,13 @@ fix (self: {
     };
     ```
 
+    - Member introspection & documentation
+
+    A struct exposes its member type map as `.members`, so tooling can walk its
+    fields. Individual members can be annotated with documentation using `field`
+    (see below); the annotation is read back as `struct.members.<name>.__field` and
+    does not affect verification.
+
     #### Function signature
   */
   struct =
@@ -485,9 +492,51 @@ fix (self: {
         (self.typedef' name (v: withErrorContext (if !isAttrs v then typeError name v else verify' v)))
         // {
           override = mkStruct';
+          # Expose the member type map so introspection tooling (doc generation,
+          # option explorers) can walk a struct's fields & their `field` metadata.
+          # This is a reference to the already-allocated members set, so it costs
+          # nothing at verification time.
+          inherit members;
         };
     in
     mkStruct' { };
+
+  /*
+    field<t>
+
+    Annotate a struct member type with documentation metadata for introspection
+    tooling: a `description` string and an `example` value. The metadata is stashed
+    under the `__field` attribute and is completely ignored by verification — a
+    `field`-wrapped type verifies exactly as the type it wraps, so this adds no cost
+    on the verification path.
+
+    #### Example
+    ``` nix
+    korora.struct "point" {
+      x = korora.field { description = "horizontal offset"; example = 3; } korora.int;
+      y = korora.int;
+    }
+    ```
+
+    Introspection reads the metadata back through the struct's exposed `members`:
+    ``` nix
+    (korora.struct "point" { x = korora.field { description = "horizontal offset"; } korora.int; })
+      .members.x.__field.description
+    # -> "horizontal offset"
+    ```
+
+    When annotating an optional member, wrap the outermost type so the metadata is
+    preserved: `field { ... } (optionalAttr t)`, not `optionalAttr (field { ... } t)`.
+  */
+  field =
+    # Metadata to attach: { description ? null, example ? null }
+    {
+      description ? null,
+      example ? null,
+    }:
+    # Type to annotate
+    t:
+    t // { __field = { inherit description example; }; };
 
   /*
     optionalAttr<t>

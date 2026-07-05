@@ -406,6 +406,84 @@ lib.fix (
           };
           expected = "in struct 'testStruct': in member 'foo': Expected type 'string' but value '1' is of type 'int'";
         };
+
+        # A struct exposes its member type map for introspection.
+        testMembers = {
+          expr = builtins.attrNames testStruct.members;
+          expected = [ "foo" ];
+        };
+
+        # `.members` survives `.override` unchanged.
+        testMembersAfterOverride = {
+          expr = builtins.attrNames testStructNonTotal.members;
+          expected = [ "foo" ];
+        };
+      };
+
+    field =
+      let
+        documented =
+          types.field
+            {
+              description = "A greeting";
+              example = "hello";
+            }
+            types.string;
+
+        st = types.struct "documentedStruct" {
+          greeting = documented;
+          plain = types.int;
+        };
+      in
+      {
+        # Annotation does not affect verification: a field-wrapped type verifies
+        # exactly as the type it wraps.
+        testVerifyPasses = {
+          expr = documented.verify "hi";
+          expected = null;
+        };
+
+        testVerifyFails = {
+          expr = documented.verify 1;
+          expected = "Expected type 'string' but value '1' is of type 'int'";
+        };
+
+        # Metadata is retrievable for introspection.
+        testMetadata = {
+          expr = documented.__field;
+          expected = {
+            description = "A greeting";
+            example = "hello";
+          };
+        };
+
+        # Unset metadata keys default to null.
+        testMetadataDefaults = {
+          expr = (types.field { description = "only a description"; } types.int).__field;
+          expected = {
+            description = "only a description";
+            example = null;
+          };
+        };
+
+        # Metadata is reachable through the struct's exposed members.
+        testStructMemberMetadata = {
+          expr = st.members.greeting.__field.description;
+          expected = "A greeting";
+        };
+
+        # Un-annotated members carry no metadata.
+        testPlainMemberHasNoMetadata = {
+          expr = st.members.plain ? __field;
+          expected = false;
+        };
+
+        # Annotating the outermost type preserves optionality (`__name`), so the
+        # struct still treats the member as optional.
+        testComposesWithOptionalAttr = {
+          expr = (types.field { description = "opt"; } (types.optionalAttr types.string)).__name;
+          expected = "optionalAttr";
+        };
       };
 
     optionalAttr =
