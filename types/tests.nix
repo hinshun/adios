@@ -225,6 +225,12 @@ lib.fix (
           expr = testListOf.verify 1;
           expected = "Expected type 'listOf<string>' but value '1' is of type 'int'";
         };
+
+        # The element type is exposed for introspection.
+        testElem = {
+          expr = testListOf.elem.name;
+          expected = "string";
+        };
       };
 
     attrsOf =
@@ -250,6 +256,18 @@ lib.fix (
           expr = testAttrsOf.verify 1;
           expected = "Expected type 'attrsOf<string>' but value '1' is of type 'int'";
         };
+
+        # The value type is exposed for introspection, so tooling can drill
+        # `attrsOf<struct>` down to the struct's members.
+        testElem = {
+          expr = testAttrsOf.elem.name;
+          expected = "string";
+        };
+
+        testElemMembers = {
+          expr = builtins.attrNames (types.attrsOf (types.struct "s" { a = types.int; })).elem.members;
+          expected = [ "a" ];
+        };
       };
 
     union =
@@ -265,6 +283,12 @@ lib.fix (
         testInvalid = {
           expr = testUnion.verify 1;
           expected = "Expected type 'union<string>' but value '1' is of type 'int'";
+        };
+
+        # The member types are exposed for introspection.
+        testVariants = {
+          expr = map (t: t.name) (types.union [ types.str types.int ]).variants;
+          expected = [ "string" "int" ];
         };
       };
 
@@ -328,6 +352,12 @@ lib.fix (
         testInvalid = {
           expr = testOption.verify 3;
           expected = "in option<string>: Expected type 'string' but value '3' is of type 'int'";
+        };
+
+        # The wrapped type is exposed for introspection.
+        testElem = {
+          expr = testOption.elem.name;
+          expected = "string";
         };
       };
 
@@ -517,6 +547,12 @@ lib.fix (
           };
           expected = "in struct 'testOptionalAttrStruct': in member 'optionalFoo': in optionalAttr<string>: Expected type 'string' but value '1234' is of type 'int'";
         };
+
+        # The wrapped type is exposed for introspection.
+        testElem = {
+          expr = (types.optionalAttr types.string).elem.name;
+          expected = "string";
+        };
       };
 
     enum =
@@ -587,6 +623,12 @@ lib.fix (
         testValid = {
           expr = testTuple.verify [ "xyz" 123 ];
           expected = null;
+        };
+
+        # The member types are exposed for introspection.
+        testMembers = {
+          expr = map (t: t.name) testTuple.members;
+          expected = [ "string" "int" ];
         };
       };
 

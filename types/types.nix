@@ -252,7 +252,11 @@ fix (self: {
       inherit (t) verify;
       withErrorContext = addErrorContext "in ${name}";
     in
-    self.typedef' name (v: if v == null then null else withErrorContext (verify v));
+    self.typedef' name (v: if v == null then null else withErrorContext (verify v))
+    # Expose the wrapped element type for introspection (see `field`).
+    // {
+      elem = t;
+    };
 
   /*
     listOf<t>
@@ -265,7 +269,10 @@ fix (self: {
       inherit (t) verify;
       withErrorContext = addErrorContext "in ${name} element";
     in
-    self.typedef' name (v: if !isList v then typeError name v else withErrorContext (all' verify v));
+    self.typedef' name (v: if !isList v then typeError name v else withErrorContext (all' verify v))
+    // {
+      elem = t;
+    };
 
   /*
     listOf<t>
@@ -280,7 +287,10 @@ fix (self: {
     in
     self.typedef' name (
       v: if !isAttrs v then typeError name v else withErrorContext (all' verify (attrValues v))
-    );
+    )
+    // {
+      elem = t;
+    };
 
   /*
     union<types...>
@@ -293,7 +303,11 @@ fix (self: {
       name = "union<${concatStringsSep "," (map (t: t.name) types)}>";
       funcs = map (t: t.verify) types;
     in
-    self.typedef name (v: any (func: func v == null) funcs);
+    self.typedef name (v: any (func: func v == null) funcs)
+    # Expose the member types for introspection (see `field`).
+    // {
+      variants = types;
+    };
 
   /*
     intersection<types...>
@@ -306,7 +320,10 @@ fix (self: {
       name = "intersection<${concatStringsSep "," (map (t: t.name) types)}>";
       funcs = map (t: t.verify) types;
     in
-    self.typedef name (v: all (func: func v == null) funcs);
+    self.typedef name (v: all (func: func v == null) funcs)
+    // {
+      variants = types;
+    };
 
   /*
     rename<name, type>
@@ -548,7 +565,10 @@ fix (self: {
       inherit (t) verify;
       withErrorContext = addErrorContext "in ${name}";
     in
-    self.typedef' name (v: withErrorContext (verify v));
+    self.typedef' name (v: withErrorContext (verify v))
+    // {
+      elem = t;
+    };
 
   /*
     enum<name, elems...>
@@ -586,7 +606,10 @@ fix (self: {
       if ! isList v then typeError name v
       else if (length v) != len then "Expected tuple to have length ${toString len} but value '${toPretty v}' has length ${toString (length v)}"
       else withErrorContext (verifyValue v 0)
-    );
+    )
+    // {
+      members = members;
+    };
 
   /*
     Create a wrapped type checked function.

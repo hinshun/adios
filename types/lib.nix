@@ -186,6 +186,12 @@ in
             "{ }"
           else if v ? type && v.type == "derivation" then
             "<derivation ${v.name or "???"}>"
+          # A korora type: render it by name rather than dumping its internals. Types expose
+          # their sub-types (`elem`/`variants`/`members`) for introspection, and a recursive
+          # type (e.g. a struct whose field references the enclosing type) would otherwise send
+          # this walk into an infinite loop.
+          else if v ? __name && v ? verify && isFunction v.verify then
+            "<type ${v.name or v.__name}>"
           else
             "{"
             + introSpace
